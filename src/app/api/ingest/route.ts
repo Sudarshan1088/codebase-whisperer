@@ -138,7 +138,7 @@ export async function POST(req: NextRequest) {
             }
             
             let newEmbeddings: number[][] = [];
-            let newProvider: AIProvider = 'huggingface';
+            let newProvider: AIProvider = 'gemini';
             
             if (bucketB.length > 0) {
               const { embeddings, provider } = await AIRouter.generateIngestionEmbeddings(bucketB.map(b => b.text));

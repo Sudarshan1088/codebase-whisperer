@@ -22,7 +22,7 @@ export default function ChatInterface({ repoId, chatId, initialMessages }: { rep
 
   const chatIdRef = useRef<string>(chatId || crypto.randomUUID());
 
-  const { messages, status, sendMessage } = useChat({
+  const { messages, status, error, sendMessage } = useChat({
     messages: initialMessages,
     transport: new DefaultChatTransport({ 
       api: '/api/chat',
@@ -182,6 +182,12 @@ export default function ChatInterface({ repoId, chatId, initialMessages }: { rep
                </div>
              </div>
           </motion.div>
+        )}
+
+        {error && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-sm">
+            Failed to get a response: {error.message || 'Please check your API configuration and try again.'}
+          </div>
         )}
       </div>
 

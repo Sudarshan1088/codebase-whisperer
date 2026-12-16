@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { streamText } from 'ai';
+import { createUIMessageStream, createUIMessageStreamResponse, streamText, UIMessageChunk } from 'ai';
 import { createHuggingFace } from '@ai-sdk/huggingface';
 import { google } from '@ai-sdk/google';
 import { connectToDatabase, CODE_CHUNKS_COLLECTION, CodeChunk, CHATS_COLLECTION, ChatThread, ChatMessage } from '@/lib/services/db';
@@ -8,7 +8,7 @@ import { auth } from '@clerk/nextjs/server';
 
 export const runtime = 'nodejs';
 
-// Primary Provider
+// Secondary Fallback Provider
 const hf = createHuggingFace({
   apiKey: process.env.HF_TOKEN,
 });
@@ -63,7 +63,7 @@ export async function POST(req: NextRequest) {
 
     // 1. Determine which provider was used for this repository
     const sampleDoc = await collection.findOne({ repo_id });
-    const provider: AIProvider = sampleDoc?.provider || 'huggingface'; // Default to huggingface for older docs
+    const provider: AIProvider = sampleDoc?.provider || 'gemini'; // Default to Google Gemini
 
     // 2. Generate Query Embedding using Strict Provider Matching
     let queryEmbedding: number[] | null = null;
@@ -206,52 +206,109 @@ INSTRUCTIONS:
       }
     };
 
-    // 6. Stream the Response using Vercel AI SDK with LLM Failover
-    let result;
-    try {
-      // Primary: Hugging Face (Qwen 7B)
-      result = await streamText({
-        model: hf('Qwen/Qwen2.5-Coder-7B-Instruct'),
-        system: systemPrompt,
-        messages: modelMessages,
-        onFinish: async (event) => {
-          console.log('[Chat Stream Finished]', {
-            finishReason: event.finishReason,
-            textLength: event.text.length,
-            usage: event.usage,
-          });
-          await saveChatThread(event.text);
-        },
-      });
-    } catch (llmError: any) {
-      const msg = llmError?.message || 'Unknown error';
-      console.warn(`[AI Router] Hugging Face stream failed (${msg}), failing over to Google Gemini`);
-      
-      try {
-        // Secondary: Google Gemini
-        result = await streamText({
-          model: google('gemini-2.5-flash'),
-          system: systemPrompt,
-          messages: modelMessages,
-          onFinish: async (event) => {
-            console.log('[Chat Stream Finished (Gemini)]', {
-              finishReason: event.finishReason,
-              textLength: event.text.length,
-              usage: event.usage,
-            });
-            await saveChatThread(event.text);
-          },
-        });
-      } catch (geminiError: any) {
-        console.error('[Chat Route] Error generating gemini text:', geminiError);
-        throw geminiError;
-      }
+    // 6. Stream the Response using Vercel AI SDK with real stream-level LLM Failover (Gemini default)
+    const candidates: Array<{ name: string; model: Parameters<typeof streamText>[0]['model'] }> = [
+      { name: 'Google Gemini', model: google('gemini-2.5-flash') },
+    ];
+    if (process.env.HF_TOKEN) {
+      candidates.push({ name: 'Hugging Face', model: hf('Qwen/Qwen2.5-Coder-7B-Instruct') });
     }
+
+    const stream = createUIMessageStream({
+      execute: async ({ writer }) => {
+        let lastErrorMessage = 'Failed to generate response.';
+
+        for (let i = 0; i < candidates.length; i++) {
+          const candidate = candidates[i];
+          const hasFallback = i < candidates.length - 1;
+          let streamError: string | null = null;
+
+          try {
+            const result = streamText({
+              model: candidate.model,
+              system: systemPrompt,
+              messages: modelMessages,
+              onFinish: async (event) => {
+                console.log(`[Chat Stream Finished (${candidate.name})]`, {
+                  finishReason: event.finishReason,
+                  textLength: event.text.length,
+                  usage: event.usage,
+                });
+                if (event.text.trim()) {
+                  await saveChatThread(event.text);
+                }
+              },
+            });
+
+            const reader = result
+              .toUIMessageStream({
+                onError: (err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  streamError = msg;
+                  return msg;
+                },
+              })
+              .getReader();
+
+            // Buffer initial lifecycle chunks until real content starts so a startup
+            // API error (e.g. 400/402/429) can cleanly fail over to the next provider.
+            const pendingChunks: UIMessageChunk[] = [];
+            let committed = false;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+
+              if (!committed) {
+                if (value.type === 'error') {
+                  lastErrorMessage = streamError || value.errorText || 'Provider stream error';
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+
+                pendingChunks.push(value);
+
+                if (value.type === 'text-delta' || value.type === 'reasoning-delta' || value.type === 'finish') {
+                  committed = true;
+                  for (const chunk of pendingChunks) {
+                    writer.write(chunk);
+                  }
+                  pendingChunks.length = 0;
+                }
+              } else {
+                writer.write(value);
+              }
+            }
+
+            if (committed) {
+              return;
+            }
+
+            if (pendingChunks.length > 0 && !streamError) {
+              for (const chunk of pendingChunks) {
+                writer.write(chunk);
+              }
+              return;
+            }
+          } catch (err: unknown) {
+            lastErrorMessage = err instanceof Error ? err.message : 'Unknown error';
+          }
+
+          if (hasFallback) {
+            console.warn(`[AI Router] ${candidate.name} stream failed (${lastErrorMessage}), failing over to ${candidates[i + 1].name}`);
+          } else {
+            console.error(`[Chat Route] ${candidate.name} stream failed:`, lastErrorMessage);
+          }
+        }
+
+        writer.write({ type: 'error', errorText: lastErrorMessage });
+      },
+    });
 
     const responseHeaders = new Headers();
     responseHeaders.set('x-source-files', Array.from(sourceFiles).join(','));
 
-    return result.toUIMessageStreamResponse({ headers: responseHeaders });
+    return createUIMessageStreamResponse({ stream, headers: responseHeaders });
 
   } catch (error: any) {
     console.error('[Chat Route] Error:', error);

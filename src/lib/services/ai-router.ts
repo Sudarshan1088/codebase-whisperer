@@ -12,37 +12,32 @@ export interface IngestionEmbeddingsResult {
 export class AIRouter {
   /**
    * Used during repo ingestion.
-   * Prioritizes Hugging Face, falls back to Gemini if rate limited or out of credits.
+   * Prioritizes Google Gemini, falls back to Hugging Face if Gemini fails and HF_TOKEN is configured.
    */
   static async generateIngestionEmbeddings(texts: string[]): Promise<IngestionEmbeddingsResult> {
     try {
-      // 1. Try Primary Provider (Hugging Face)
+      // 1. Try Primary Provider (Gemini)
+      // Gemini's gemini-embedding-001 outputs 3072 dimensions
+      const { embeddings } = await embedMany({
+        model: google.textEmbeddingModel('gemini-embedding-001'),
+        values: texts,
+      });
+      return {
+        embeddings,
+        provider: 'gemini',
+      };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!process.env.HF_TOKEN) {
+        throw error;
+      }
+
+      console.warn(`[AI Router] Primary embedding provider (Gemini) failed (${msg}). Falling back to Hugging Face...`);
       const embeddings = await HuggingFaceService.generateEmbeddings(texts);
       return {
         embeddings,
         provider: 'huggingface',
       };
-    } catch (error: any) {
-      const msg = error?.message || '';
-      // Check for common quota/rate-limit errors
-      if (msg.includes('402') || msg.includes('429') || msg.includes('Payment Required')) {
-        console.warn(`[AI Router] Primary embedding provider (Hugging Face) failed (${msg}). Initiating fallback to Google Gemini...`);
-        
-        // 2. Fallback to Secondary Provider (Gemini)
-        // Gemini's gemini-embedding-001 outputs 3072 dimensions
-        const { embeddings } = await embedMany({
-          model: google.textEmbeddingModel('gemini-embedding-001'),
-          values: texts,
-        });
-
-        return {
-          embeddings,
-          provider: 'gemini',
-        };
-      }
-      
-      // If it's not a known failover condition, rethrow
-      throw error;
     }
   }
 
